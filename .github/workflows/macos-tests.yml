@@ -1,0 +1,32 @@
+name: macOS IPC regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [streamlabs]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: IPC tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+
+    steps:
+      - uses: actions/checkout@v6
+      - name: Configure with IPC tests
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+          -Dlib-streamlabs-ipc_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo --parallel
+      - name: Run FIFO and semaphore regression tests
+        run: ctest --test-dir build -C RelWithDebInfo --output-on-failure --no-tests=error

@@ -4,6 +4,7 @@
 #include "../include/ipc-socket.hpp"
 #include "async_request.hpp"
 
+#include <atomic>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,7 +23,7 @@ public:
 	socket_osx(os::open_only_t, const std::string name);
 	~socket_osx();
 
-	uint32_t read(char *buffer, size_t buffer_length, bool is_blocking, SocketType t);
+	uint32_t read(char *buffer, size_t buffer_length, bool is_header, SocketType t);
 	uint32_t write(const char *buffer, size_t buffer_length, SocketType t);
 
 	virtual void handle_accept_callback(os::error code, size_t length) override;
@@ -31,6 +32,7 @@ public:
 	virtual void set_connected(bool is_connected) override;
 	virtual os::error accept(std::shared_ptr<os::async_op> &op, os::async_op_cb_t cb) override;
 
+	void cancel_request_reader();
 	void clean_file_descriptors();
 
 private:
@@ -40,9 +42,8 @@ private:
 	std::string name_rep = "";
 	int file_req;
 	int file_rep;
-	int fd_write;
-	int fd_read_b;
-	int fd_read_nb;
+	int fd_read = -1;
+	std::atomic_bool request_cancelled{false};
 };
 }
 }

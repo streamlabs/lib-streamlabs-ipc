@@ -1,6 +1,18 @@
 #include "ipc-socket-osx.hpp"
+#include "ipc.hpp"
 
+#include <algorithm>
 #include <errno.h>
+#include <fcntl.h>
+
+static int open_fifo(const std::string &path, int flags)
+{
+	int fd;
+	do {
+		fd = open(path.c_str(), flags);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
 
 std::unique_ptr<os::apple::socket_osx> os::apple::socket_osx::create(os::create_only_t, const std::string &name)
 {
@@ -25,9 +37,6 @@ os::apple::socket_osx::socket_osx(os::create_only_t, const std::string name)
 	if (mkfifo(name_rep.c_str(), S_IRUSR | S_IWUSR) < 0)
 		throw std::exception((const std::exception &)"Could not create reply pipe");
 
-	fd_write = -1;
-	fd_read_b = -1;
-	fd_read_nb = -1;
 	created = true;
 }
 
@@ -36,125 +45,92 @@ os::apple::socket_osx::socket_osx(os::open_only_t, const std::string name)
 	this->name_req = name + "-req";
 	this->name_rep = name + "-rep";
 
-	fd_write = -1;
-	fd_read_b = -1;
-	fd_read_nb = -1;
 	connected = true;
 }
 
 os::apple::socket_osx::~socket_osx() {}
 
+void os::apple::socket_osx::cancel_request_reader()
+{
+	// Publish cancellation first. One byte wakes a blocked read, even mid-payload.
+	request_cancelled.store(true);
+	const int fd = open_fifo(name_req, O_RDWR | O_NONBLOCK);
+	if (fd < 0) {
+		ipc::log("Failed to open the IPC request FIFO for shutdown.");
+		return;
+	}
+
+	const char wake = 0;
+	ssize_t count;
+	do {
+		count = ::write(fd, &wake, sizeof(wake));
+	} while (count < 0 && errno == EINTR);
+	// A full FIFO already has data to wake the reader.
+	if (count < 0 && errno != EAGAIN)
+		ipc::log("Failed to wake the IPC request reader.");
+	close(fd);
+}
+
 void os::apple::socket_osx::clean_file_descriptors()
 {
-	if (fd_write > 0)
-		close(fd_write);
-
-	if (fd_read_b > 0)
-		close(fd_read_b);
-
-	if (fd_read_nb > 0)
-		close(fd_read_nb);
+	if (fd_read >= 0) {
+		close(fd_read);
+		fd_read = -1;
+	}
 
 	remove(name_req.c_str());
 	remove(name_rep.c_str());
 }
 
-uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is_blocking, SocketType t)
+uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is_header, SocketType t)
 {
-	os::error err = os::error::Error;
-	long ret = 0;
-	int sizeChunks = 8 * 1024; // 8KB
-	int offset = 0;
-	int file_descriptor = -1;
-	std::string typePipe = t == REQUEST ? "server" : "client";
+	// Keep the FIFO open between reads so the payload stays queued after the writer closes.
+	if (is_header && fd_read < 0)
+		fd_read = open_fifo(t == REQUEST ? name_req : name_rep, O_RDWR);
+	if (fd_read < 0)
+		return static_cast<uint32_t>(os::error::Error);
 
-	if (is_blocking) {
-		fd_read_b = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_RDWR);
-		if (fd_read_b < 0) {
-			goto end;
-		}
-	} else {
-		fd_read_nb = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_RDWR | O_NONBLOCK);
-		if (fd_read_nb < 0) {
-			goto end;
-		}
+	// A short or interrupted header read must never consume payload bytes.
+	const auto cancelled = [this, t] { return t == REQUEST && request_cancelled.load(); };
+	size_t offset = 0;
+	while (offset < buffer_length && !cancelled()) {
+		const ssize_t count = ::read(fd_read, buffer + offset, buffer_length - offset);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		offset += static_cast<size_t>(count);
 	}
 
-	file_descriptor = is_blocking ? fd_read_b : fd_read_nb;
-
-	while (ret <= 0) {
-		ret = ::read(file_descriptor, buffer, buffer_length);
-		if (ret > 0)
-			offset += ret;
-
-		while (ret != 0 && (ret == (sizeChunks - 8) || ret == sizeChunks || ret < 0)) {
-			std::vector<char> new_chunks;
-			new_chunks.resize(sizeChunks);
-			ret = ::read(file_descriptor, new_chunks.data(), new_chunks.size());
-
-			if (ret > 0) {
-				::memcpy(buffer + offset, new_chunks.data(), ret);
-				offset += ret;
-			}
-		}
+	// The wakeup itself may have supplied the last missing byte.
+	const bool complete = offset == buffer_length && !cancelled();
+	if (!is_header || !complete) {
+		close(fd_read);
+		fd_read = -1;
 	}
-	if (ret < 0) {
-		goto end;
-	}
-	err = os::error::Success;
-
-	if (!is_blocking) {
-		if (fd_read_b > 0)
-			close(fd_read_b);
-		if (fd_read_nb > 0)
-			close(fd_read_nb);
-	}
-
-end:
-	return (uint32_t)err;
+	return static_cast<uint32_t>(complete ? os::error::Success : os::error::Error);
 }
 
 uint32_t os::apple::socket_osx::write(const char *buffer, size_t buffer_length, SocketType t)
 {
-	os::error err = os::error::Error;
-	long ret = 0;
-	int sizeChunks = 8 * 1024; // 8KB
-	std::string typePipe = t == REQUEST ? "client" : "server";
+	const int fd = open_fifo(t == REQUEST ? name_req : name_rep, O_WRONLY | O_DSYNC);
+	if (fd < 0)
+		return static_cast<uint32_t>(os::error::Error);
 
-	if (fd_write > 0)
-		close(fd_write);
-
-	fd_write = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_WRONLY | O_DSYNC);
-	if (fd_write < 0) {
-		goto end;
+	// A signal can interrupt a write before or after the FIFO accepts part of a chunk.
+	constexpr size_t chunk_size = 8 * 1024;
+	size_t offset = 0;
+	while (offset < buffer_length) {
+		const ssize_t count = ::write(fd, buffer + offset, std::min(chunk_size, buffer_length - offset));
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		offset += static_cast<size_t>(count);
 	}
 
-	if (buffer_length <= sizeChunks) {
-		ret = ::write(fd_write, buffer, buffer_length);
-	} else {
-		int size_wrote = 0;
-		while (size_wrote < buffer_length) {
-			if (fd_write < 0)
-				fd_write = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_WRONLY | O_DSYNC);
-
-			bool end = (buffer_length - size_wrote) <= sizeChunks;
-			size_t size_to_write = end ? buffer_length - size_wrote : sizeChunks;
-			ret = ::write(fd_write, buffer + size_wrote, size_to_write);
-			if (ret < 0)
-				break;
-			size_wrote += size_to_write;
-			close(fd_write);
-			fd_write = -1;
-		}
-	}
-
-	if (ret < 0) {
-		goto end;
-	}
-	err = os::error::Success;
-
-end:
-	return (uint32_t)err;
+	close(fd);
+	return static_cast<uint32_t>(offset == buffer_length ? os::error::Success : os::error::Error);
 }
 
 bool os::apple::socket_osx::is_created()

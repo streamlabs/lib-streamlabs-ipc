@@ -2,6 +2,8 @@
 #include "../include/error.hpp"
 #include "ipc-socket-osx.hpp"
 
+#include <atomic>
+
 namespace ipc {
 class server;
 
@@ -9,9 +11,10 @@ class server_instance_osx : public server_instance {
 public:
 	server_instance_osx(server *owner, std::shared_ptr<ipc::socket> socket, int call_timeout);
 	~server_instance_osx();
+	bool has_semaphores() const { return m_reader_sem != SEM_FAILED && m_writer_sem != SEM_FAILED; }
 
 private:
-	bool m_stopWorkers = false;
+	std::atomic_bool m_stopWorkers{false};
 	std::thread m_worker_requests;
 	std::thread m_worker_replies;
 	std::string reader_sem_name = "semaphore-server-reader";
@@ -31,10 +34,10 @@ private:
 	int64_t m_clientId;
 
 	bool is_alive();
+	void stop_workers();
 	void worker_req();
 	void worker_rep();
-	void read_callback_init(os::error ec, size_t size);
-	void read_callback_msg(os::error ec, size_t size);
+	void read_callback_msg();
 	void read_callback_msg_write(std::vector<char> &write_buffer);
 	void write_callback(os::error ec, size_t size);
 };

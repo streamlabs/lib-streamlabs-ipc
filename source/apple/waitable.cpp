@@ -1,6 +1,6 @@
 #include "async_op.hpp"
+#include "semaphore.hpp"
 #include "waitable.hpp"
-#include <semaphore.h>
 
 os::error os::waitable::wait(waitable *item, std::chrono::nanoseconds timeout)
 {
@@ -29,12 +29,8 @@ wait_retry:
 
 os::error os::waitable::wait(waitable *item)
 {
-	sem_t *sem = (sem_t *)item->get_waitable();
-
-	if (sem_wait(sem) < 0)
-		return os::error::Error;
-
-	return os::error::Success;
+	auto *sem = static_cast<sem_t *>(item->get_waitable());
+	return os::apple::wait_for_semaphore(sem) ? os::error::Success : os::error::Error;
 }
 
 os::error os::waitable::wait_any(waitable **items, size_t items_count, size_t &signalled_index, std::chrono::nanoseconds timeout)

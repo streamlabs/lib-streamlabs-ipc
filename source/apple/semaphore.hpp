@@ -8,6 +8,9 @@
 
 namespace os {
 namespace apple {
+[[nodiscard]] sem_t *create_semaphore(const std::string &name, unsigned int initial_count);
+[[nodiscard]] bool wait_for_semaphore(sem_t *sem);
+
 class semaphore : public os::semaphore {
 	sem_t *sem;
 
@@ -24,4 +27,4 @@ protected:
 } // namespace apple
 } // namespace os
 
-#endif OS_APPLE_SEMAPHORE_HPP
+#endif // OS_APPLE_SEMAPHORE_HPP
