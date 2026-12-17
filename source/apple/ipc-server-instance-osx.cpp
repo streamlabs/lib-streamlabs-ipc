@@ -1,4 +1,5 @@
 #include "ipc-server-instance-osx.hpp"
+#include "semaphore.hpp"
 
 std::shared_ptr<ipc::server_instance> ipc::server_instance::create(server *owner, std::shared_ptr<ipc::socket> socket, int call_timeout)
 {
@@ -11,8 +12,6 @@ ipc::server_instance_osx::server_instance_osx(ipc::server *owner, std::shared_pt
 	m_socket = std::dynamic_pointer_cast<os::apple::socket_osx>(conn);
 	m_clientId = 0;
 
-	m_stopWorkers = false;
-
 	sem_unlink(reader_sem_name.c_str());
 	remove(reader_sem_name.c_str());
 	m_reader_sem = sem_open(reader_sem_name.c_str(), O_CREAT | O_EXCL, 0644, 1);
@@ -21,20 +20,19 @@ ipc::server_instance_osx::server_instance_osx(ipc::server *owner, std::shared_pt
 	remove(writer_sem_name.c_str());
 	m_writer_sem = sem_open(writer_sem_name.c_str(), O_CREAT | O_EXCL, 0644, 0);
 
+	if (m_reader_sem == SEM_FAILED || m_writer_sem == SEM_FAILED) {
+		ipc::log("Failed to open IPC server semaphores.");
+		m_stopWorkers = true;
+		return;
+	}
+
 	m_worker_requests = std::thread(std::bind(&ipc::server_instance_osx::worker_req, this));
 	m_worker_replies = std::thread(std::bind(&ipc::server_instance_osx::worker_rep, this));
 }
 
 ipc::server_instance_osx::~server_instance_osx()
 {
-	// Threading
-	m_stopWorkers = true;
-
-	// Unblock current sync read by send dummy data
-	std::vector<char> buffer(sizeof(ipc_size_t));
-	buffer.push_back('1');
-	ipc::make_sendable(buffer);
-	m_socket->write(buffer.data(), buffer.size(), REQUEST);
+	stop_workers();
 
 	if (m_worker_replies.joinable())
 		m_worker_replies.join();
@@ -42,8 +40,23 @@ ipc::server_instance_osx::~server_instance_osx()
 	if (m_worker_requests.joinable())
 		m_worker_requests.join();
 
-	sem_close(m_writer_sem);
+	if (m_writer_sem != SEM_FAILED)
+		sem_close(m_writer_sem);
+	if (m_reader_sem != SEM_FAILED)
+		sem_close(m_reader_sem);
 	m_socket->clean_file_descriptors();
+}
+
+void ipc::server_instance_osx::stop_workers()
+{
+	if (m_stopWorkers.exchange(true))
+		return;
+
+	// Either worker may have left after a failed wait. Wake the other one
+	// whether it is waiting for a permit or for the next request header.
+	sem_post(m_reader_sem);
+	sem_post(m_writer_sem);
+	m_socket->wake_request_reader();
 }
 
 bool ipc::server_instance_osx::is_alive()
@@ -61,9 +74,18 @@ void ipc::server_instance_osx::worker_req()
 {
 	// Loop
 	while ((!m_stopWorkers) && m_socket->is_connected()) {
-		sem_wait(m_reader_sem);
+		if (!os::apple::wait_for_semaphore(m_reader_sem)) {
+			ipc::log("Failed to acquire the IPC server reader semaphore.");
+			stop_workers();
+			return;
+		}
+		if (m_stopWorkers)
+			return;
+
 		m_rbuf.resize(sizeof(ipc_size_t));
 		os::error ec = (os::error)m_socket->read(m_rbuf.data(), m_rbuf.size(), true, REQUEST);
+		if (m_stopWorkers)
+			return;
 		read_callback_init(ec, m_rbuf.size());
 	}
 }
@@ -72,8 +94,11 @@ void ipc::server_instance_osx::worker_rep()
 {
 	// Loop
 	while ((!m_stopWorkers) && m_socket->is_connected()) {
-		sem_wait(m_writer_sem);
-
+		if (!os::apple::wait_for_semaphore(m_writer_sem)) {
+			ipc::log("Failed to acquire the IPC server writer semaphore.");
+			stop_workers();
+			return;
+		}
 		if (m_stopWorkers)
 			return;
 

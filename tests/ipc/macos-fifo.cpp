@@ -1,5 +1,6 @@
 #include "apple/ipc-socket-osx.hpp"
 #include "ipc.hpp"
+#include "waitable.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -58,6 +60,50 @@ void interrupt_blocked_thread(pthread_t thread)
 	check(pthread_kill(thread, SIGUSR1) == 0, "Could not interrupt IPC thread");
 	while (!interrupted.load())
 		std::this_thread::yield();
+}
+
+void check_interrupted_wait()
+{
+	struct semaphore_waitable : os::waitable {
+		sem_t *sem;
+		void *get_waitable() override { return sem; }
+	} item;
+
+	const auto name = "/ipc-wait-" + std::to_string(getpid());
+	item.sem = sem_open(name.c_str(), O_CREAT | O_EXCL, 0600, 0);
+	check(item.sem != SEM_FAILED, "Could not create test semaphore");
+	check(sem_unlink(name.c_str()) == 0, "Could not unlink test semaphore");
+
+	const auto waiter = pthread_self();
+	std::thread signaler([&] {
+		interrupt_blocked_thread(waiter);
+		interrupt_blocked_thread(waiter);
+		check(sem_post(item.sem) == 0, "Could not post test semaphore");
+	});
+	check(item.wait() == os::error::Success, "Interrupted semaphore wait failed");
+	signaler.join();
+	check(sem_trywait(item.sem) == -1 && errno == EAGAIN, "Wait returned without consuming the permit");
+	check(sem_close(item.sem) == 0, "Could not close test semaphore");
+
+	item.sem = SEM_FAILED;
+	check(item.wait() == os::error::Error, "Invalid semaphore granted a permit");
+}
+
+void check_shutdown_wakeup(const std::string &path, bool wake_first)
+{
+	auto server = socket_osx::create(os::create_only, path);
+	if (wake_first)
+		server->wake_request_reader();
+
+	std::vector<char> buffer(header_size, '!');
+	std::thread reader([&] { check(server->read(buffer.data(), buffer.size(), true, REQUEST) == success, "Shutdown header read failed"); });
+	if (!wake_first) {
+		interrupt_blocked_thread(reader.native_handle());
+		server->wake_request_reader();
+	}
+	reader.join();
+	check(ipc::read_size(buffer) == 0, "Unexpected shutdown header");
+	server->clean_file_descriptors();
 }
 
 void check_interrupted_reply(socket_osx &client, const std::string &path, size_t prefix)
@@ -172,12 +218,16 @@ void check_frame(socket_osx &sender, socket_osx &receiver, SocketType pipe, size
 
 int main()
 {
+	setup_signal();
+	check_interrupted_wait();
+
 	char directory[] = "./ipc-fifo-XXXXXX";
 	check(mkdtemp(directory) != nullptr, "Could not create test directory");
 	const std::string path = std::string(directory) + "/test";
+	check_shutdown_wakeup(path, true);
+	check_shutdown_wakeup(path, false);
 	auto server = socket_osx::create(os::create_only, path);
 	auto client = socket_osx::create(os::open_only, path);
-	setup_signal();
 	// Interrupt both an empty FIFO and a header split across two writes.
 	check_interrupted_reply(*client, path, 0);
 	check_interrupted_reply(*client, path, 3);

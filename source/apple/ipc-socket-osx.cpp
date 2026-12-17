@@ -1,4 +1,5 @@
 #include "ipc-socket-osx.hpp"
+#include "ipc.hpp"
 
 #include <algorithm>
 #include <errno.h>
@@ -49,8 +50,33 @@ os::apple::socket_osx::socket_osx(os::open_only_t, const std::string name)
 
 os::apple::socket_osx::~socket_osx() {}
 
+void os::apple::socket_osx::wake_request_reader()
+{
+	// A blocking writer would wait forever if the reader already exited.
+	// Keep the wakeup queued until join even if the reader has yet to open the FIFO.
+	fd_wake = open_fifo(name_req, O_RDWR | O_NONBLOCK);
+	if (fd_wake < 0) {
+		ipc::log("Failed to open the IPC request FIFO for shutdown.");
+		return;
+	}
+
+	const ipc::ipc_size_t header = 0;
+	ssize_t count;
+	do {
+		count = ::write(fd_wake, &header, sizeof(header));
+	} while (count < 0 && errno == EINTR);
+	// A full FIFO already has data to wake the reader.
+	if (count < 0 && errno != EAGAIN)
+		ipc::log("Failed to wake the IPC request reader.");
+}
+
 void os::apple::socket_osx::clean_file_descriptors()
 {
+	if (fd_wake >= 0) {
+		close(fd_wake);
+		fd_wake = -1;
+	}
+
 	if (fd_read >= 0) {
 		close(fd_read);
 		fd_read = -1;

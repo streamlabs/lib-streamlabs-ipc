@@ -8,6 +8,8 @@
 
 namespace os {
 namespace apple {
+[[nodiscard]] bool wait_for_semaphore(sem_t *sem);
+
 class semaphore : public os::semaphore {
 	sem_t *sem;
 
@@ -24,4 +26,4 @@ protected:
 } // namespace apple
 } // namespace os
 
-#endif OS_APPLE_SEMAPHORE_HPP
+#endif // OS_APPLE_SEMAPHORE_HPP
