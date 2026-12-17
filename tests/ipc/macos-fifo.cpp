@@ -46,17 +46,20 @@ void setup_signal()
 	check(pthread_sigmask(SIG_UNBLOCK, &signals, nullptr) == 0, "Could not unblock SIGUSR1");
 }
 
-void interrupt_blocked_thread(pthread_t thread)
+void wait_until_blocked(pthread_t thread)
 {
-	interrupted.store(false);
-	// Wait for the thread to block in the kernel before sending the signal.
 	thread_basic_info_data_t info{};
 	do {
 		mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
 		auto result = thread_info(pthread_mach_thread_np(thread), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count);
 		check(result == KERN_SUCCESS, "Could not inspect IPC thread");
 	} while (info.run_state != TH_STATE_WAITING);
+}
 
+void interrupt_blocked_thread(pthread_t thread)
+{
+	interrupted.store(false);
+	wait_until_blocked(thread);
 	check(pthread_kill(thread, SIGUSR1) == 0, "Could not interrupt IPC thread");
 	while (!interrupted.load())
 		std::this_thread::yield();
@@ -95,16 +98,18 @@ void check_shutdown_wakeup(const std::string &path, bool wake_first)
 {
 	auto server = socket_osx::create(os::create_only, path);
 	if (wake_first)
-		server->wake_request_reader();
+		server->cancel_request_reader();
 
 	std::vector<char> buffer(header_size, '!');
-	std::thread reader([&] { check(server->read(buffer.data(), buffer.size(), true, REQUEST) == success, "Shutdown header read failed"); });
+	std::thread reader([&] {
+		const auto result = server->read(buffer.data(), buffer.size(), true, REQUEST);
+		check(result == static_cast<uint32_t>(os::error::Error), "Cancelled header read succeeded");
+	});
 	if (!wake_first) {
 		interrupt_blocked_thread(reader.native_handle());
-		server->wake_request_reader();
+		server->cancel_request_reader();
 	}
 	reader.join();
-	check(ipc::read_size(buffer) == 0, "Unexpected shutdown header");
 	server->clean_file_descriptors();
 }
 
@@ -144,6 +149,36 @@ std::vector<char> make_frame(size_t size)
 		frame[header_size + i] = static_cast<char>(i % 251);
 	ipc::make_sendable(frame);
 	return frame;
+}
+
+void check_shutdown_during_payload(const std::string &path, size_t missing)
+{
+	auto server = socket_osx::create(os::create_only, path);
+	constexpr size_t prefix = 32;
+	const auto frame = make_frame(prefix + missing);
+	const int fd = open((path + "-req").c_str(), O_RDWR | O_NONBLOCK);
+	check(fd >= 0, "Could not open request FIFO");
+	constexpr size_t sent = header_size + prefix;
+	check(write(fd, frame.data(), sent) == static_cast<ssize_t>(sent), "Could not write partial request");
+
+	std::vector<char> buffer(header_size);
+	check(server->read(buffer.data(), header_size, true, REQUEST) == success, "Request header read failed");
+	check(ipc::read_size(buffer) == prefix + missing, "Unexpected request size");
+	close(fd);
+	buffer.resize(ipc::read_size(buffer));
+	std::atomic<bool> started{false};
+	std::thread reader([&] {
+		started.store(true);
+		const auto result = server->read(buffer.data(), buffer.size(), false, REQUEST);
+		check(result == static_cast<uint32_t>(os::error::Error), "Shutdown completed a truncated request");
+	});
+	while (!started.load())
+		std::this_thread::yield();
+	wait_until_blocked(reader.native_handle());
+	server->cancel_request_reader();
+	reader.join();
+	check(std::equal(buffer.begin(), buffer.begin() + prefix, frame.begin() + header_size), "Reader did not consume the request prefix");
+	server->clean_file_descriptors();
 }
 
 enum class InterruptAt { Open, FullPipe, PartialWrite };
@@ -228,6 +263,9 @@ int main()
 	const std::string path = std::string(directory) + "/test";
 	check_shutdown_wakeup(path, true);
 	check_shutdown_wakeup(path, false);
+	constexpr size_t missing_bytes[] = {1, header_size, header_size + 1, 8192};
+	for (size_t missing : missing_bytes)
+		check_shutdown_during_payload(path, missing);
 	auto server = socket_osx::create(os::create_only, path);
 	auto client = socket_osx::create(os::open_only, path);
 	// Interrupt both an empty FIFO and a header split across two writes.

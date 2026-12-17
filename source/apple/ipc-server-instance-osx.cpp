@@ -56,10 +56,10 @@ void ipc::server_instance_osx::stop_workers()
 		return;
 
 	// Either worker may have left after a failed wait. Wake the other one
-	// whether it is waiting for a permit or for the next request header.
+	// whether it is waiting for a permit, a header, or the rest of a request.
 	sem_post(m_reader_sem);
 	sem_post(m_writer_sem);
-	m_socket->wake_request_reader();
+	m_socket->cancel_request_reader();
 }
 
 bool ipc::server_instance_osx::is_alive()
@@ -75,7 +75,12 @@ bool ipc::server_instance_osx::is_alive()
 
 void ipc::server_instance_osx::worker_req()
 {
-	// Loop
+	const auto read_request = [this](size_t size, bool header) {
+		m_rbuf.resize(size);
+		const auto result = static_cast<os::error>(m_socket->read(m_rbuf.data(), size, header, REQUEST));
+		return result == os::error::Success && !m_stopWorkers;
+	};
+
 	while ((!m_stopWorkers) && m_socket->is_connected()) {
 		if (!os::apple::wait_for_semaphore(m_reader_sem)) {
 			ipc::log("Failed to acquire the IPC server reader semaphore.");
@@ -85,11 +90,16 @@ void ipc::server_instance_osx::worker_req()
 		if (m_stopWorkers)
 			return;
 
-		m_rbuf.resize(sizeof(ipc_size_t));
-		os::error ec = (os::error)m_socket->read(m_rbuf.data(), m_rbuf.size(), true, REQUEST);
-		if (m_stopWorkers)
+		if (!read_request(sizeof(ipc_size_t), true)) {
+			stop_workers();
 			return;
-		read_callback_init(ec, m_rbuf.size());
+		}
+		const auto size = read_size(m_rbuf);
+		if (size <= 1 || !read_request(size, false)) {
+			stop_workers();
+			return;
+		}
+		read_callback_msg();
 	}
 }
 
@@ -142,23 +152,7 @@ void ipc::server_instance_osx::worker_rep()
 	}
 }
 
-void ipc::server_instance_osx::read_callback_init(os::error ec, size_t size)
-{
-	os::error ec2 = os::error::Success;
-
-	if (ec == os::error::Success || ec == os::error::MoreData) {
-		ipc_size_t n_size = read_size(m_rbuf);
-		if (n_size > 1) {
-			m_rbuf.resize(n_size);
-			ec2 = (os::error)m_socket->read(m_rbuf.data(), m_rbuf.size(), false, REQUEST);
-			read_callback_msg(ec, m_rbuf.size());
-		} else {
-			sem_post(m_writer_sem);
-		}
-	}
-}
-
-void ipc::server_instance_osx::read_callback_msg(os::error ec, size_t size)
+void ipc::server_instance_osx::read_callback_msg()
 {
 	ipc::message::function_call fnc_call_msg;
 

@@ -4,6 +4,7 @@
 #include "../include/ipc-socket.hpp"
 #include "async_request.hpp"
 
+#include <atomic>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,7 +32,7 @@ public:
 	virtual void set_connected(bool is_connected) override;
 	virtual os::error accept(std::shared_ptr<os::async_op> &op, os::async_op_cb_t cb) override;
 
-	void wake_request_reader();
+	void cancel_request_reader();
 	void clean_file_descriptors();
 
 private:
@@ -42,7 +43,7 @@ private:
 	int file_req;
 	int file_rep;
 	int fd_read = -1;
-	int fd_wake = -1;
+	std::atomic_bool request_cancelled{false};
 };
 }
 }

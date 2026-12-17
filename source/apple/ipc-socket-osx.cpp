@@ -50,33 +50,29 @@ os::apple::socket_osx::socket_osx(os::open_only_t, const std::string name)
 
 os::apple::socket_osx::~socket_osx() {}
 
-void os::apple::socket_osx::wake_request_reader()
+void os::apple::socket_osx::cancel_request_reader()
 {
-	// A blocking writer would wait forever if the reader already exited.
-	// Keep the wakeup queued until join even if the reader has yet to open the FIFO.
-	fd_wake = open_fifo(name_req, O_RDWR | O_NONBLOCK);
-	if (fd_wake < 0) {
+	// Publish cancellation first. One byte wakes a blocked read, even mid-payload.
+	request_cancelled.store(true);
+	const int fd = open_fifo(name_req, O_RDWR | O_NONBLOCK);
+	if (fd < 0) {
 		ipc::log("Failed to open the IPC request FIFO for shutdown.");
 		return;
 	}
 
-	const ipc::ipc_size_t header = 0;
+	const char wake = 0;
 	ssize_t count;
 	do {
-		count = ::write(fd_wake, &header, sizeof(header));
+		count = ::write(fd, &wake, sizeof(wake));
 	} while (count < 0 && errno == EINTR);
 	// A full FIFO already has data to wake the reader.
 	if (count < 0 && errno != EAGAIN)
 		ipc::log("Failed to wake the IPC request reader.");
+	close(fd);
 }
 
 void os::apple::socket_osx::clean_file_descriptors()
 {
-	if (fd_wake >= 0) {
-		close(fd_wake);
-		fd_wake = -1;
-	}
-
 	if (fd_read >= 0) {
 		close(fd_read);
 		fd_read = -1;
@@ -95,8 +91,9 @@ uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is
 		return static_cast<uint32_t>(os::error::Error);
 
 	// A short or interrupted header read must never consume payload bytes.
+	const auto cancelled = [this, t] { return t == REQUEST && request_cancelled.load(); };
 	size_t offset = 0;
-	while (offset < buffer_length) {
+	while (offset < buffer_length && !cancelled()) {
 		const ssize_t count = ::read(fd_read, buffer + offset, buffer_length - offset);
 		if (count < 0 && errno == EINTR)
 			continue;
@@ -105,11 +102,13 @@ uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is
 		offset += static_cast<size_t>(count);
 	}
 
-	if (!is_header || offset != buffer_length) {
+	// The wakeup itself may have supplied the last missing byte.
+	const bool complete = offset == buffer_length && !cancelled();
+	if (!is_header || !complete) {
 		close(fd_read);
 		fd_read = -1;
 	}
-	return static_cast<uint32_t>(offset == buffer_length ? os::error::Success : os::error::Error);
+	return static_cast<uint32_t>(complete ? os::error::Success : os::error::Error);
 }
 
 uint32_t os::apple::socket_osx::write(const char *buffer, size_t buffer_length, SocketType t)
