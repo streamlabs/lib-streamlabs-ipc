@@ -154,7 +154,9 @@ void ipc::server_instance_osx::read_callback_msg_write(std::vector<char> &write_
 	if (write_buffer.size() != 0) {
 		if ((!m_wop || !m_wop->is_valid()) && (m_write_queue.size() == 0)) {
 			ipc::make_sendable(write_buffer);
-			os::error ec2 = (os::error)m_socket->write(write_buffer.data(), write_buffer.size(), REPLY);
+			const auto result = static_cast<os::error>(m_socket->write(write_buffer.data(), write_buffer.size(), REPLY));
+			if (result != os::error::Success)
+				ipc::log("Failed to write %zu-byte IPC reply.", write_buffer.size());
 		} else {
 			m_write_queue.push(std::move(write_buffer));
 		}

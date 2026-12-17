@@ -40,7 +40,6 @@ private:
 	std::string name_rep = "";
 	int file_req;
 	int file_rep;
-	int fd_write = -1;
 	int fd_read = -1;
 };
 }

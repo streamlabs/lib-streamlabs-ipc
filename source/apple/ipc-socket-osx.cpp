@@ -1,7 +1,17 @@
 #include "ipc-socket-osx.hpp"
 
+#include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
+
+static int open_fifo(const std::string &path, int flags)
+{
+	int fd;
+	do {
+		fd = open(path.c_str(), flags);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
 
 std::unique_ptr<os::apple::socket_osx> os::apple::socket_osx::create(os::create_only_t, const std::string &name)
 {
@@ -41,11 +51,6 @@ os::apple::socket_osx::~socket_osx() {}
 
 void os::apple::socket_osx::clean_file_descriptors()
 {
-	if (fd_write >= 0) {
-		close(fd_write);
-		fd_write = -1;
-	}
-
 	if (fd_read >= 0) {
 		close(fd_read);
 		fd_read = -1;
@@ -57,13 +62,9 @@ void os::apple::socket_osx::clean_file_descriptors()
 
 uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is_header, SocketType t)
 {
-	// Keep the FIFO open from header through payload, even while the writer
-	// closes and reopens its end between chunks.
-	if (is_header && fd_read < 0) {
-		do {
-			fd_read = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_RDWR);
-		} while (fd_read < 0 && errno == EINTR);
-	}
+	// Keep the FIFO open between reads so the payload stays queued after the writer closes.
+	if (is_header && fd_read < 0)
+		fd_read = open_fifo(t == REQUEST ? name_req : name_rep, O_RDWR);
 	if (fd_read < 0)
 		return static_cast<uint32_t>(os::error::Error);
 
@@ -87,45 +88,24 @@ uint32_t os::apple::socket_osx::read(char *buffer, size_t buffer_length, bool is
 
 uint32_t os::apple::socket_osx::write(const char *buffer, size_t buffer_length, SocketType t)
 {
-	os::error err = os::error::Error;
-	long ret = 0;
-	int sizeChunks = 8 * 1024; // 8KB
-	std::string typePipe = t == REQUEST ? "client" : "server";
+	const int fd = open_fifo(t == REQUEST ? name_req : name_rep, O_WRONLY | O_DSYNC);
+	if (fd < 0)
+		return static_cast<uint32_t>(os::error::Error);
 
-	if (fd_write >= 0)
-		close(fd_write);
-
-	fd_write = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_WRONLY | O_DSYNC);
-	if (fd_write < 0) {
-		goto end;
+	// A signal can interrupt a write before or after the FIFO accepts part of a chunk.
+	constexpr size_t chunk_size = 8 * 1024;
+	size_t offset = 0;
+	while (offset < buffer_length) {
+		const ssize_t count = ::write(fd, buffer + offset, std::min(chunk_size, buffer_length - offset));
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		offset += static_cast<size_t>(count);
 	}
 
-	if (buffer_length <= sizeChunks) {
-		ret = ::write(fd_write, buffer, buffer_length);
-	} else {
-		int size_wrote = 0;
-		while (size_wrote < buffer_length) {
-			if (fd_write < 0)
-				fd_write = open(t == REQUEST ? name_req.c_str() : name_rep.c_str(), O_WRONLY | O_DSYNC);
-
-			bool end = (buffer_length - size_wrote) <= sizeChunks;
-			size_t size_to_write = end ? buffer_length - size_wrote : sizeChunks;
-			ret = ::write(fd_write, buffer + size_wrote, size_to_write);
-			if (ret < 0)
-				break;
-			size_wrote += size_to_write;
-			close(fd_write);
-			fd_write = -1;
-		}
-	}
-
-	if (ret < 0) {
-		goto end;
-	}
-	err = os::error::Success;
-
-end:
-	return (uint32_t)err;
+	close(fd);
+	return static_cast<uint32_t>(offset == buffer_length ? os::error::Success : os::error::Error);
 }
 
 bool os::apple::socket_osx::is_created()
