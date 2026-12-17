@@ -193,7 +193,15 @@ TARGET_LINK_LIBRARIES(${PROJECT_NAME}
 # Others
 ################################################################################
 IF(lib-streamlabs-ipc_BUILD_TESTS)
-	ADD_SUBDIRECTORY(tests/shared)
-	ADD_SUBDIRECTORY(tests/ipc/simple-multi-client)
-	ADD_SUBDIRECTORY(tests/ipc/synchronous-call)
+	IF(APPLE)
+		ENABLE_TESTING()
+		ADD_EXECUTABLE(test_ipc_macos_fifo tests/ipc/macos-fifo.cpp)
+		TARGET_LINK_LIBRARIES(test_ipc_macos_fifo PRIVATE lib-streamlabs-ipc)
+		ADD_TEST(NAME ipc.macos-fifo COMMAND test_ipc_macos_fifo)
+		SET_TESTS_PROPERTIES(ipc.macos-fifo PROPERTIES TIMEOUT 10)
+	ELSE()
+		ADD_SUBDIRECTORY(tests/shared)
+		ADD_SUBDIRECTORY(tests/ipc/simple-multi-client)
+		ADD_SUBDIRECTORY(tests/ipc/synchronous-call)
+	ENDIF()
 ENDIF(lib-streamlabs-ipc_BUILD_TESTS)

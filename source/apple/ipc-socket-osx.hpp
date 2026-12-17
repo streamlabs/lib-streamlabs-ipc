@@ -22,7 +22,7 @@ public:
 	socket_osx(os::open_only_t, const std::string name);
 	~socket_osx();
 
-	uint32_t read(char *buffer, size_t buffer_length, bool is_blocking, SocketType t);
+	uint32_t read(char *buffer, size_t buffer_length, bool is_header, SocketType t);
 	uint32_t write(const char *buffer, size_t buffer_length, SocketType t);
 
 	virtual void handle_accept_callback(os::error code, size_t length) override;
@@ -40,9 +40,8 @@ private:
 	std::string name_rep = "";
 	int file_req;
 	int file_rep;
-	int fd_write;
-	int fd_read_b;
-	int fd_read_nb;
+	int fd_write = -1;
+	int fd_read = -1;
 };
 }
 }
