@@ -11,6 +11,7 @@ class server_instance_osx : public server_instance {
 public:
 	server_instance_osx(server *owner, std::shared_ptr<ipc::socket> socket, int call_timeout);
 	~server_instance_osx();
+	bool has_semaphores() const { return m_reader_sem != SEM_FAILED && m_writer_sem != SEM_FAILED; }
 
 private:
 	std::atomic_bool m_stopWorkers{false};

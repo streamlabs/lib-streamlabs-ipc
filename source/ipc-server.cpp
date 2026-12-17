@@ -146,8 +146,10 @@ void ipc::server::spawn_client(std::shared_ptr<ipc::socket> socket)
 	std::cout << "Server - spawn_client" << std::endl;
 	std::unique_lock<std::mutex> ul(m_clients_mtx);
 
-	// std::shared_ptr<ipc::server_instance> client = std::make_shared<ipc::server_instance>(this, socket);
 	std::shared_ptr<ipc::server_instance> client = ipc::server_instance::create(this, socket, m_callTimeout);
+	if (!client)
+		return;
+
 	if (m_handlerConnect.first) {
 		m_handlerConnect.first(m_handlerConnect.second, 0);
 	}

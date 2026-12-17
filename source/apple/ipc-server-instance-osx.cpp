@@ -3,7 +3,8 @@
 
 std::shared_ptr<ipc::server_instance> ipc::server_instance::create(server *owner, std::shared_ptr<ipc::socket> socket, int call_timeout)
 {
-	return std::make_unique<ipc::server_instance_osx>(owner, socket, call_timeout);
+	auto instance = std::make_shared<ipc::server_instance_osx>(owner, socket, call_timeout);
+	return instance->has_semaphores() ? instance : nullptr;
 }
 
 ipc::server_instance_osx::server_instance_osx(ipc::server *owner, std::shared_ptr<ipc::socket> conn, int call_timeout)
@@ -14,13 +15,13 @@ ipc::server_instance_osx::server_instance_osx(ipc::server *owner, std::shared_pt
 
 	sem_unlink(reader_sem_name.c_str());
 	remove(reader_sem_name.c_str());
-	m_reader_sem = sem_open(reader_sem_name.c_str(), O_CREAT | O_EXCL, 0644, 1);
+	m_reader_sem = os::apple::create_semaphore(reader_sem_name, 1);
 
 	sem_unlink(writer_sem_name.c_str());
 	remove(writer_sem_name.c_str());
-	m_writer_sem = sem_open(writer_sem_name.c_str(), O_CREAT | O_EXCL, 0644, 0);
+	m_writer_sem = os::apple::create_semaphore(writer_sem_name, 0);
 
-	if (m_reader_sem == SEM_FAILED || m_writer_sem == SEM_FAILED) {
+	if (!has_semaphores()) {
 		ipc::log("Failed to open IPC server semaphores.");
 		m_stopWorkers = true;
 		return;
@@ -40,11 +41,13 @@ ipc::server_instance_osx::~server_instance_osx()
 	if (m_worker_requests.joinable())
 		m_worker_requests.join();
 
+	// The watcher can retry a failed startup using the same FIFOs.
+	if (has_semaphores())
+		m_socket->clean_file_descriptors();
 	if (m_writer_sem != SEM_FAILED)
 		sem_close(m_writer_sem);
 	if (m_reader_sem != SEM_FAILED)
 		sem_close(m_reader_sem);
-	m_socket->clean_file_descriptors();
 }
 
 void ipc::server_instance_osx::stop_workers()

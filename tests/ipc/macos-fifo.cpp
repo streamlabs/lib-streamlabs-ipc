@@ -69,6 +69,8 @@ void check_interrupted_wait()
 		void *get_waitable() override { return sem; }
 	} item;
 
+	// Darwin can return descriptor zero as a valid semaphore when stdin is closed.
+	close(STDIN_FILENO);
 	const auto name = "/ipc-wait-" + std::to_string(getpid());
 	item.sem = sem_open(name.c_str(), O_CREAT | O_EXCL, 0600, 0);
 	check(item.sem != SEM_FAILED, "Could not create test semaphore");

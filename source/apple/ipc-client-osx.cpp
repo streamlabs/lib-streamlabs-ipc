@@ -22,7 +22,7 @@ ipc::client_osx::client_osx(std::string socketPath)
 
 	sem_unlink(writer_sem_name.c_str());
 	remove(writer_sem_name.c_str());
-	m_writer_sem = sem_open(writer_sem_name.c_str(), O_CREAT | O_EXCL, 0644, 1);
+	m_writer_sem = os::apple::create_semaphore(writer_sem_name, 1);
 
 	buffer.resize(130000);
 
@@ -131,7 +131,7 @@ std::vector<ipc::value> ipc::client_osx::call_synchronous_helper(const std::stri
 	std::string path = "/tmp/" + sem_name;
 	sem_unlink(path.c_str());
 	remove(path.c_str());
-	cd.sem = sem_open(path.c_str(), O_CREAT | O_EXCL, 0644, 0);
+	cd.sem = os::apple::create_semaphore(path, 0);
 	if (cd.sem == SEM_FAILED) {
 		return {};
 	}
